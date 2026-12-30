@@ -1,0 +1,139 @@
+name: Vérifier le catalogue vide de simulation
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_decision:
+        description: Commit de la décision (40 caractères)
+        required: true
+        type: string
+      commit_catalogue:
+        description: Commit du catalogue (40 caractères)
+        required: true
+        type: string
+      sha256_decision:
+        description: SHA-256 du fichier de décision
+        required: true
+        type: string
+      sha256_catalogue:
+        description: SHA-256 du fichier du catalogue
+        required: true
+        type: string
+      sha256_attestation:
+        description: SHA-256 du fichier d’attestation (laisser vide avant la première émission)
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  verifier:
+    name: Relire les fichiers publics de simulation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Contrôler les empreintes, le catalogue vide et l’état de la confirmation
+        env:
+          REF_H: ${{ inputs.commit_decision }}
+          REF_C: ${{ inputs.commit_catalogue }}
+          HASH_H: ${{ inputs.sha256_decision }}
+          HASH_C: ${{ inputs.sha256_catalogue }}
+          HASH_S: ${{ inputs.sha256_attestation }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash, createPublicKey, verify } from 'node:crypto';
+
+          // Les empreintes de l’essai servent de références. Aucune confiance de production.
+          const e = process.env;
+          const root = 'https://api.github.com/repos/Davy-M/kerno-engine-catalog/contents/';
+          const prefix = 'v2/x86_64-pc-windows-msvc/stable/';
+          const branch = 'attestations-simulation';
+          const hash = data => createHash('sha256').update(data).digest('hex');
+          const requireOk = value => { if (!value) throw Error(); };
+          const empty = list => Array.isArray(list) && list.length === 0;
+          let step = 'Paramètres publics';
+
+          async function read(path, ref, expected) {
+            const response = await fetch(root + path + '?ref=' + ref, {
+              method: 'GET', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(15000),
+              headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2026-03-10',
+                'Cache-Control': 'no-cache, no-store', 'User-Agent': 'catalogue-vide-simulation' }
+            });
+            requireOk((response.headers.get('age') ?? '0') === '0' && !response.headers.has('retry-after'));
+            const file = await response.json();
+            if (!expected) {
+              requireOk(response.status === 404 && file.message === 'Not Found' && !file.errors);
+              return;
+            }
+            requireOk(response.status === 200 && file.type === 'file' && file.path === path &&
+              file.encoding === 'base64' && file.size > 0 && file.size < 65536);
+            const bytes = Buffer.from(file.content, 'base64');
+            requireOk(bytes.length === file.size && hash(bytes) === expected);
+            return bytes;
+          }
+
+          function documentOf(envelope, kind) {
+            const doc = JSON.parse(envelope.document);
+            requireOk(doc.format === 2 && doc.purpose === 'fr.kerno.engine.v2.' + kind &&
+              doc.environment === 'simulation' && doc.target === 'x86_64-pc-windows-msvc' &&
+              doc.channel === 'stable' && doc.epoch === 1);
+            return doc;
+          }
+
+          try {
+            requireOk(e.GITHUB_REPOSITORY === 'Davy-M/kerno-engine-catalog' && e.GITHUB_REPOSITORY_ID === '1518213441' &&
+              e.GITHUB_REF === 'refs/heads/main' && e.GITHUB_EVENT_NAME === 'workflow_dispatch');
+            for (const id of [e.REF_H, e.REF_C]) requireOk(/^[a-f0-9]{40}$/.test(id));
+            for (const digest of [e.HASH_H, e.HASH_C, ...(e.HASH_S ? [e.HASH_S] : [])])
+              requireOk(/^[a-f0-9]{64}$/.test(digest));
+
+            step = 'Décision de simulation';
+            const decision = ref => read(prefix + 'decision.json', ref, e.HASH_H);
+            const first = await decision('simulation');
+            requireOk(first.equals(await decision(e.REF_H)));
+            const h = JSON.parse(first);
+            const d = documentOf(h.decision, 'decision');
+            requireOk(!h.stop && d.revision === 1 && d.commit === e.REF_C &&
+              empty(d.revoked) && empty(d.revoked_keys));
+            const now = Math.floor(Date.now() / 1000);
+            requireOk(d.published_at <= now && now < d.expires_at);
+
+            step = 'Catalogue vide au commit annoncé';
+            const c = JSON.parse(await read(prefix + 'catalogue.json', e.REF_C, e.HASH_C));
+            const listing = documentOf(c, 'catalog');
+            requireOk(d.catalog_sha256 === hash(c.document) && listing.revision === d.revision &&
+              listing.published_at === d.published_at && listing.expires_at === d.expires_at &&
+              listing.offer === null && empty(listing.packages) && empty(listing.revoked));
+
+            step = 'Attestation de simulation';
+            const confirmation = () => read(prefix + 'attestation.json', branch, e.HASH_S);
+            const bytes = await confirmation();
+            if (bytes) {
+              const envelope = JSON.parse(bytes);
+              const a = documentOf(envelope, 'attestation');
+              const delegation = documentOf(h.renewal_delegation, 'delegation');
+              const key = createPublicKey({ key: Buffer.from(delegation.key, 'base64'), format: 'der', type: 'spki' });
+              requireOk(hash(h.renewal_delegation.document) === d.renewal_delegation_sha256 &&
+                delegation.role === 'renewal' && delegation.algorithm === 'ECDSA_SHA_256' &&
+                key.asymmetricKeyDetails.namedCurve === 'prime256v1' && hash(delegation.key) === a.key_id &&
+                a.key_id === delegation.key_id && a.revision === d.revision &&
+                a.decision_sha256 === hash(h.decision.document) && a.catalog_sha256 === d.catalog_sha256 &&
+                Number.isSafeInteger(a.sequence) && a.sequence > 0 && Number.isSafeInteger(a.issued_at) &&
+                a.issued_at >= Math.max(d.published_at, delegation.not_before) && a.issued_at <= now &&
+                now < a.expires_at && a.expires_at === Math.min(d.expires_at, delegation.expires_at, a.issued_at + 2592000) &&
+                verify('sha256', Buffer.from(envelope.document), key, Buffer.from(envelope.signature, 'base64')));
+            } else {
+              step = 'Branche de confirmation avant la première émission';
+              await read('README.md', branch, '50ce1508110bb5fa8081c97422e7149ef9cd5f3e2e0e9a0be0539ee2c2b202c1');
+              await confirmation();
+            }
+
+            step = 'Seconde lecture de la décision';
+            requireOk(first.equals(await decision('simulation')));
+            console.log('Simulation uniquement. Décision inchangée, offre absente et zéro paquet.');
+            console.log(bytes ? 'Attestation de test vérifiée.' : 'Branche lisible et attestation absente.');
+          } catch {
+            console.error(step + ' — contrôle interrompu.');
+            process.exitCode = 1;
+          }
+          NODE
